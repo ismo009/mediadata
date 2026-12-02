@@ -96,11 +96,13 @@ class Scope:
     counting: bool = False
     keywords: list[str] = field(default_factory=list)
     me: bool = False  # the question is about the signed-in user ("mes tâches")
+    # Checkbox fields named in the question ("sur fond vert" -> sg_fond_vert__ = oui).
+    checks: list[dict] = field(default_factory=list)
 
     @property
     def structured(self) -> bool:
         return any([self.project, self.sequence, self.step, self.person, self.bucket,
-                    self.late, self.blocked])
+                    self.late, self.blocked, self.checks])
 
     def describe(self, target: Optional[str] = None) -> str:
         """Human (French) description of the scope, e.g. 'tâches, production « X », en retard'."""
@@ -118,6 +120,7 @@ class Scope:
             parts.append("en retard (échéance dépassée, non terminées)")
         if self.blocked:
             parts.append("bloquées par une tâche amont non terminée")
+        parts += [f"« {c['label']} » = oui" for c in self.checks]
         return ", ".join(parts) or "recherche libre"
 
 
@@ -239,6 +242,26 @@ def _find_person(question: str, people: list[dict]) -> Optional[dict]:
     return hits[0] if len(hits) == 1 else None
 
 
+CHECKBOX_MIN_CHARS = 4
+
+
+def _checkbox_fields(connection: sqlite3.Connection, question: str, entity_type: str) -> list[dict]:
+    """Checkbox fields of `entity_type` whose ShotGrid label appears in the question.
+
+    "plans sur fond vert" names the "Fond Vert ?" field: filtering in SQL gives the exact
+    list and count, which a small model cannot reliably extract from a long list.
+    """
+    found = []
+    for row in connection.execute(
+        "SELECT field, display_name FROM entity_fields WHERE entity_type=? AND data_type='checkbox'",
+        (entity_type,),
+    ):
+        core = _core(normalize(row["display_name"]))
+        if len(core) >= CHECKBOX_MIN_CHARS and re.search(rf"(?<!\w){re.escape(core)}(?!\w)", question):
+            found.append({"field": row["field"], "label": row["display_name"]})
+    return found
+
+
 ME_RE = (
     r"\b(mes|mon|ma)\s+(taches?|plans?|notes?|productions?|projets?|retards?|versions?|assets?|"
     r"echeances?|deadlines?|rendus?)\b"
@@ -270,6 +293,7 @@ def parse_question(connection: sqlite3.Connection, question: str, me: Optional[d
         if re.search(pattern, q):
             scope.bucket = bucket
             break
+    scope.checks = _checkbox_fields(connection, q, scope.entity_type or "Task")
     scope.late = bool(re.search(LATE_RE, q))
     scope.blocked = bool(re.search(BLOCKED_RE, q))
     scope.counting = bool(re.search(COUNT_RE, q))
@@ -332,6 +356,9 @@ def _filters(scope: Scope, entity_type: str) -> tuple[str, list[Any]]:
             f"json_extract(r.data_json,'$.due_date') < date('now') "
             f"AND LOWER(COALESCE(r.status,'')) NOT IN ({DONE_SQL})"
         )
+    for check in scope.checks:
+        clauses.append("json_extract(r.data_json, ?) = 1")
+        params.append(f"$.{check['field']}")
     if scope.blocked:
         clauses.append(
             f"LOWER(COALESCE(r.status,'')) NOT IN ({DONE_SQL}) AND EXISTS ("

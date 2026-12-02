@@ -70,7 +70,13 @@ def facts(db: sqlite3.Connection) -> dict:
         JOIN shotgrid_records u ON u.entity_type='HumanUser' AND u.entity_id=l.dst_id AND u.name='Maxime Pierre'
         WHERE t.entity_type='Task' AND LOWER(COALESCE(t.status,'')) NOT IN ({DONE_SQL})"""
     )
+    shot_where = "entity_type='Shot' AND project_id=? AND json_extract(data_json,'$.sg_fond_vert__') "
+    green_shot = one(f"SELECT name FROM shotgrid_records WHERE {shot_where}= 1 ORDER BY name", cocottes)
+    plain_shot = one(f"SELECT name FROM shotgrid_records WHERE {shot_where}IS NOT 1 "
+                     "AND json_extract(data_json,'$.sg_shot_type')='NO VFX' ORDER BY name", cocottes)
     return {
+        "green_shot": green_shot,
+        "plain_shot": plain_shot,
         "comp_in_progress": comp_in_progress,
         "maxime_open": maxime_open,
         "active": len(active),
@@ -109,6 +115,12 @@ def cases(f: dict) -> list[dict]:
          "history": [{"role": "user", "content": "Où en est Les Cocottes en Papier ?"},
                      {"role": "assistant", "content": f"Les Cocottes en Papier compte {f['cocottes_tasks']} tâches."}],
          "must": [num_re(f["cocottes_late"])]},
+        # Custom ShotGrid fields, sent to the model under their ShotGrid labels.
+        {"q": "Quels plans de Les Cocottes en Papier sont tournés sur fond vert ?",
+         "must": [re.escape(f["green_shot"])], "must_not": [re.escape(f["plain_shot"])]},
+        {"q": "Quel est le type du plan 002_190 ?", "must": [r"\bVFX\b"], "must_not": [r"NO VFX"]},
+        {"q": "Quelle est la deadline de rendu de Les Cocottes en Papier ?",
+         "must": [r"21 janv|21/01/2027|2027-01-21|21 janvier"]},
     ]
 
 

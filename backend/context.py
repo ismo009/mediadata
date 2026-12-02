@@ -267,6 +267,12 @@ def render_context(found: dict[str, Any], labels: dict[str, dict], drive: list[d
         main_type = stats.get("entity_type") if stats and "taches" not in stats else None
         if main_type and main_type != "Project":
             shown = sum(1 for r in records if r.get("entity_type") == main_type)
+            noun = TYPE_FR_PLURAL.get(main_type, main_type)
+            # Count only the requested items: context lines (production, séquence) are
+            # not results, and small models read the header as the answer's total.
+            header = f"ÉLÉMENTS TROUVÉS ({shown} {noun} affichés"
+            if len(records) > shown:
+                header += ", précédés de leur contexte"
             if stats["total"] > shown:
                 header += (f" ; liste PARTIELLE : seulement {shown} {TYPE_FR_PLURAL.get(main_type, main_type)}"
                            f" sur {stats['total']}")

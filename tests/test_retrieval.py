@@ -187,3 +187,25 @@ def test_context_lists_custom_fields_with_their_shotgrid_labels():
     assert "Milestone" not in line and "Thumbnail" not in line and "Date Updated" not in line
     # Without a stored schema, raw field names are never shown to the model.
     assert "Haute" not in record_line(record, {}, date(2026, 3, 1), False, None)
+
+
+def test_checkbox_field_named_in_the_question_filters_exactly(fake, monkeypatch):
+    real = fake.schema_field_read
+
+    def schema(entity_type):
+        fields = real(entity_type)
+        if entity_type == "Shot":
+            fields["sg_fond_vert__"] = {"name": {"value": "Fond Vert ?"}, "data_type": {"value": "checkbox"}}
+        return fields
+
+    monkeypatch.setattr(fake, "schema_field_read", schema)
+    fake.data["Shot"][0]["sg_fond_vert__"] = True
+    fake.data["Shot"][1]["sg_fond_vert__"] = False
+    sync.sync_shotgrid(mode="full")
+
+    result = retrieve("Quels plans de Les Cocottes en Papier sont tournés sur fond vert ?")
+    assert ids(result, "Shot") == {20}
+    assert result["stats"]["total"] == 1
+    assert "« Fond Vert ? » = oui" in result["scope"]
+    # Without the field in the question, every shot is listed.
+    assert ids(retrieve("Quels plans de Les Cocottes en Papier ?"), "Shot") == {20, 21}
