@@ -13,11 +13,20 @@ from backend import config
 from backend.api import status_labels
 from backend.auth import google_access_token, require_user
 from backend.context import render_context
+from backend.db import database, field_labels
 from backend.prompt import SYSTEM_PROMPT
 from backend.users import User
 from backend.retrieval import STOP_WORDS, normalize, retrieve, subject_names
 
 router = APIRouter()
+
+
+def stored_field_labels() -> dict[str, dict[str, dict[str, Any]]]:
+    connection = database()
+    try:
+        return field_labels(connection)
+    finally:
+        connection.close()
 
 
 class QueryRequest(BaseModel):
@@ -123,7 +132,9 @@ async def query_stream(request: Request, payload: QueryRequest, user: User = Dep
         search_drive(google_access_token(request), payload.question),
     )
     long_text = bool(re.search(r"\b(notes?|retours?|feedbacks?)\b", normalize(search_q)))
-    labels = await asyncio.to_thread(status_labels)
+    labels, schema = await asyncio.gather(
+        asyncio.to_thread(status_labels), asyncio.to_thread(stored_field_labels)
+    )
     # Sent to the UI for the "sources" list under the answer.
     sources = {
         "scope": found["scope"],
@@ -139,7 +150,7 @@ async def query_stream(request: Request, payload: QueryRequest, user: User = Dep
             raise HTTPException(status_code=503, detail="Aucun modèle Ollama disponible.")
         model = available[0]
 
-    context = render_context(found, labels, drive, long_text=long_text, user=user)
+    context = render_context(found, labels, drive, long_text=long_text, user=user, schema=schema)
     messages = build_messages(payload, context)
 
     async def event_generator() -> AsyncGenerator[str, None]:

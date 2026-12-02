@@ -162,3 +162,28 @@ def test_production_names_tolerate_typos_and_articles(synced, question):
 def test_fuzzy_matching_does_not_invent_a_subject(synced):
     for question in ("Quels sont les projets actifs ?", "tâches en retard", "combien de notes ?"):
         assert "production «" not in retrieve(question)["scope"]
+
+
+def test_context_lists_custom_fields_with_their_shotgrid_labels():
+    from datetime import date
+
+    from backend.context import record_line
+    schema = {"Task": {
+        "sg_priority_1": {"name": "Priority", "type": "list", "values": {}},
+        "est_in_mins": {"name": "Bid", "type": "duration", "values": {}},
+        "sg_fond_vert__": {"name": "Fond Vert ?", "type": "checkbox", "values": {}},
+        "milestone": {"name": "Milestone", "type": "checkbox", "values": {}},
+        "image": {"name": "Thumbnail", "type": "image", "values": {}},
+        "updated_at": {"name": "Date Updated", "type": "date_time", "values": {}},
+    }}
+    record = {"entity_type": "Task", "id": 1, "content": "Comp", "sg_status_list": "ip",
+              "sg_priority_1": "Haute", "est_in_mins": 600, "sg_fond_vert__": True, "milestone": False,
+              "image": "https://s3/thumb.jpg", "updated_at": "2026-01-01T10:00:00Z", "start_date": "2026-02-01"}
+    line = record_line(record, {}, date(2026, 3, 1), False, schema)
+    assert "Priority : Haute" in line
+    assert "Bid : 10 h" in line
+    assert "Fond Vert ? : oui" in line
+    assert "début : 1 févr. 2026" in line
+    assert "Milestone" not in line and "Thumbnail" not in line and "Date Updated" not in line
+    # Without a stored schema, raw field names are never shown to the model.
+    assert "Haute" not in record_line(record, {}, date(2026, 3, 1), False, None)

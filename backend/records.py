@@ -1,17 +1,27 @@
 """Pure helpers that turn a raw ShotGrid record into the columns we index locally."""
 import json
+import re
 from datetime import date
 from typing import Any, Iterator, Optional
 
 from backend import config
 
-# Text fields worth full-text indexing, when present on a record.
-FTS_CONTENT_FIELDS = (
-    "subject", "content", "description", "sg_description", "code",
-    "filename", "sg_status_list", "tag_list",
-)
 # Entity links that only add noise to the relation graph.
 SKIPPED_LINK_FIELDS = {"created_by", "updated_by", "image_source_entity"}
+
+# Full-text index: every text value and the names of the entities a record links to
+# (assignees, step, shot, note links...), so custom fields and "notes de Marie sur SH020"
+# are searchable. Technical values (thumbnails, URLs, hashes, timestamps) are left out.
+FTS_SKIPPED_FIELDS = SKIPPED_LINK_FIELDS | {
+    "type", "id", "cached_display_name", "image", "filmstrip_image", "image_blur_hash",
+    "color", "otio_playable", "password_proxy", "login", "email", "tracking_settings",
+    "landing_page_url", "billboard", "sg_path_to_frames",
+    # Holds a ShotGrid UI placeholder ("Warning: If you see this displayed..."), not replies.
+    "reply_content",
+}
+FTS_MAX_LINKS = 10      # longer link lists are reverse lists (project users, shot tasks): skipped
+FTS_MAX_CHARS = 8000
+_TECHNICAL_TEXT = re.compile(r"^(https?://|/|[A-Za-z]:\\|\d{4}-\d{2}-\d{2}([ T][\d:.+-]+)?$)")
 
 # Status codes grouped by meaning (codes from this site's Status entity included).
 # DONE = the work is finished or accepted: never "late" and never "blocking".
@@ -59,8 +69,29 @@ def record_project_id(entity_type: str, record: dict[str, Any]) -> Optional[int]
     return proj["id"] if isinstance(proj, dict) and "id" in proj else None
 
 
+def _link_name(value: Any) -> Optional[str]:
+    if isinstance(value, dict) and value.get("type"):
+        name = value.get("name") or value.get("code")
+        return str(name) if name else None
+    return None
+
+
 def fts_content(record: dict[str, Any]) -> str:
-    return " ".join(str(record[k]) for k in FTS_CONTENT_FIELDS if record.get(k))
+    """Searchable text of a record: its text fields, list values and linked entity names."""
+    parts: list[str] = []
+    for key, value in record.items():
+        if key in FTS_SKIPPED_FIELDS or "image" in key or value in (None, "", [], {}):
+            continue
+        if isinstance(value, str):
+            if len(value) > 2 and not _TECHNICAL_TEXT.match(value):
+                parts.append(value)
+        elif isinstance(value, dict):
+            name = _link_name(value)
+            if name:
+                parts.append(name)
+        elif isinstance(value, list) and len(value) <= FTS_MAX_LINKS:
+            parts.extend(n for n in (_link_name(v) or (v if isinstance(v, str) else None) for v in value) if n)
+    return " ".join(parts)[:FTS_MAX_CHARS]
 
 
 def iter_links(record: dict[str, Any]) -> Iterator[tuple[str, str, int]]:

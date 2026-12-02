@@ -188,23 +188,66 @@ def store_incremental(
     return {"upserted": len(changed), "deleted": len(retired_ids)}
 
 
-def retired_since(client, since: datetime) -> dict[str, list[int]]:
-    """Records retired (deleted) in ShotGrid since `since`, read from the event log."""
-    retired: dict[str, list[int]] = {}
-    try:
-        events = client.find(
-            "EventLogEntry",
-            [["event_type", "ends_with", "_Retirement"], ["created_at", "greater_than", since]],
-            ["meta"],
-        )
-    except Exception as exc:  # no permission on the event log: the next full sync catches up
-        log.warning("Lecture du journal ShotGrid impossible : %s", exc)
-        return retired
+def _schema_value(info: dict[str, Any], key: str) -> Any:
+    value = info.get(key)
+    return value.get("value") if isinstance(value, dict) else value
+
+
+def store_fields(connection: sqlite3.Connection, entity_type: str, schema_fields: dict[str, Any]) -> None:
+    """Keep the field schema of one type (label, data type, list value labels)."""
+    rows = []
+    for field_name, info in schema_fields.items():
+        info = info or {}
+        properties = info.get("properties") or {}
+        values = _schema_value(properties, "display_values") or {}
+        rows.append((
+            entity_type,
+            field_name,
+            _schema_value(info, "name") or field_name,
+            _schema_value(info, "data_type"),
+            json.dumps(values, ensure_ascii=False) if values else None,
+        ))
+    with connection:
+        connection.execute("DELETE FROM entity_fields WHERE entity_type=?", (entity_type,))
+        connection.executemany("INSERT INTO entity_fields VALUES (?, ?, ?, ?, ?)", rows)
+
+
+def _events_since(client, suffix: str, since: datetime) -> dict[str, list[int]]:
+    found: dict[str, list[int]] = {}
+    events = client.find(
+        "EventLogEntry",
+        [["event_type", "ends_with", suffix], ["created_at", "greater_than", since]],
+        ["meta"],
+    )
     for event in events:
         meta = event.get("meta") or {}
         if meta.get("entity_type") and isinstance(meta.get("entity_id"), int):
-            retired.setdefault(meta["entity_type"], []).append(meta["entity_id"])
-    return retired
+            found.setdefault(meta["entity_type"], []).append(meta["entity_id"])
+    return found
+
+
+def lifecycle_since(client, since: datetime) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """(retired, revived) record ids per type since `since`, read from the event log.
+
+    A record restored from ShotGrid's trash keeps its old `updated_at`, so the
+    incremental query alone would never bring it back: revived ids are refetched.
+    """
+    try:
+        retired = _events_since(client, "_Retirement", since)
+        revived = _events_since(client, "_Revival", since)
+    except Exception as exc:  # no permission on the event log: the next full sync catches up
+        log.warning("Lecture du journal ShotGrid impossible : %s", exc)
+        return {}, {}
+    # A record retired then revived in the window is alive; the reverse is gone.
+    for entity_type, ids in revived.items():
+        back = set(ids)
+        retired[entity_type] = [i for i in retired.get(entity_type, []) if i not in back]
+    return retired, revived
+
+
+def retired_since(client, since: datetime) -> dict[str, list[int]]:
+    """Records retired (deleted) in ShotGrid since `since`."""
+    return lifecycle_since(client, since)[0]
 
 
 def fail_stale_sync_runs(connection: sqlite3.Connection, older_than: Optional[timedelta]) -> int:
@@ -262,6 +305,8 @@ def sync_shotgrid(run_id: Optional[int] = None, mode: str = "full") -> dict[str,
         "SELECT started_at FROM sync_runs WHERE id=?", (run_id,)
     ).fetchone()[0]
     total = deleted = 0
+    retired: dict[str, list[int]] = {}
+    revived: dict[str, list[int]] = {}
     try:
         mode = resolve_mode(connection, mode)
         with connection:
@@ -277,10 +322,11 @@ def sync_shotgrid(run_id: Optional[int] = None, mode: str = "full") -> dict[str,
             }
             watermark_row = connection.execute("SELECT MIN(last_synced_at) FROM entity_types").fetchone()
             since = datetime.fromisoformat(watermark_row[0]) - WATERMARK_MARGIN
-            retired = retired_since(client, since)
+            retired, revived = lifecycle_since(client, since)
 
         for entity_type, display in types.items():
             schema_fields = client.schema_field_read(entity_type)
+            store_fields(connection, entity_type, schema_fields)
             fields = list(schema_fields)
             if "id" not in fields:
                 fields.insert(0, "id")
@@ -295,6 +341,10 @@ def sync_shotgrid(run_id: Optional[int] = None, mode: str = "full") -> dict[str,
                 changed = fetch_records(
                     client, entity_type, fields, [["updated_at", "greater_than", since_dt]]
                 )
+                known = {r["id"] for r in changed}
+                back = [i for i in revived.get(entity_type, []) if i not in known]
+                if back:
+                    changed += fetch_records(client, entity_type, fields, [["id", "in", back]])
                 stats = store_incremental(
                     connection, entity_type, changed, retired.get(entity_type, []), display, started_at
                 )
@@ -316,6 +366,7 @@ def sync_shotgrid(run_id: Optional[int] = None, mode: str = "full") -> dict[str,
                     )]
                     _delete_records(connection, entity_type, ids)
                     connection.execute("DELETE FROM entity_types WHERE entity_type=?", (entity_type,))
+                    connection.execute("DELETE FROM entity_fields WHERE entity_type=?", (entity_type,))
 
         finished = utc_now()
         with connection:

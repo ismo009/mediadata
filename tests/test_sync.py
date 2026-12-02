@@ -213,3 +213,67 @@ def test_v1_database_is_migrated(fake, tmp_path):
 )
 def test_project_state(record, expected):
     assert project_state(record) == expected
+
+
+def test_revived_records_come_back_in_incremental_sync(fake):
+    sync.sync_shotgrid(mode="full")
+    old = next(t for t in fake.data["Task"] if t["id"] == 103)
+    fake.data["Task"] = [t for t in fake.data["Task"] if t["id"] != 103]
+    fake.data["EventLogEntry"] = [{
+        "id": 1, "type": "EventLogEntry", "event_type": "Shotgun_Task_Retirement", "created_at": later(),
+        "meta": {"entity_type": "Task", "entity_id": 103},
+    }]
+    sync.sync_shotgrid(mode="incremental")
+    assert counts("Task") == (4, 4)
+
+    # Restored from the trash: same id, untouched updated_at.
+    fake.data["Task"].append(old)
+    fake.data["EventLogEntry"] = [{
+        "id": 2, "type": "EventLogEntry", "event_type": "Shotgun_Task_Revival", "created_at": later(),
+        "meta": {"entity_type": "Task", "entity_id": 103},
+    }]
+    sync.sync_shotgrid(mode="incremental")
+    assert counts("Task") == (5, 5)
+
+
+def test_field_schema_is_stored_with_labels(fake, monkeypatch):
+    real = fake.schema_field_read
+
+    def schema(entity_type):
+        fields = real(entity_type)
+        if entity_type == "Shot":
+            fields["sg_fond_vert__"] = {"name": {"value": "Fond Vert ?"}, "data_type": {"value": "checkbox"}}
+            fields["sg_status_list"] = {
+                "name": {"value": "Status"}, "data_type": {"value": "status_list"},
+                "properties": {"display_values": {"value": {"ip": "In Progress"}}},
+            }
+        return fields
+
+    monkeypatch.setattr(fake, "schema_field_read", schema)
+    sync.sync_shotgrid(mode="full")
+    conn = db.database()
+    labels = db.field_labels(conn)
+    conn.close()
+    assert labels["Shot"]["sg_fond_vert__"] == {"name": "Fond Vert ?", "type": "checkbox", "values": {}}
+    assert labels["Shot"]["sg_status_list"]["values"] == {"ip": "In Progress"}
+    assert labels["Task"]["content"]["name"] == "content"  # no label in the schema: the field name
+
+
+def test_search_index_covers_linked_names_and_custom_text(fake):
+    fake.data["Task"][0]["sg_production_notes"] = "attendre le retour client"
+    fake.data["Task"][0]["image"] = "https://s3.example/thumb.jpg"
+    sync.sync_shotgrid(mode="full")
+    conn = db.database()
+
+    def hits(query):
+        return {r[0] for r in conn.execute(
+            "SELECT r.entity_id FROM shotgrid_fts f JOIN shotgrid_records r ON r.rowid=f.rowid "
+            "WHERE r.entity_type='Task' AND shotgrid_fts MATCH ?", (query,))}
+
+    try:
+        assert hits('"curie"') == {100, 102}          # assignee name
+        assert hits('"compositing"') == {100, 102}    # step name
+        assert hits('"client"') == {100}              # custom text field
+        assert hits('"s3"') == set()                  # thumbnails are not indexed
+    finally:
+        conn.close()

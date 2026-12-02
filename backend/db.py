@@ -6,7 +6,7 @@ from typing import Any, Iterable, Optional
 from backend import config
 from backend.records import fts_content, iter_links
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 _initialized: set[str] = set()
 
 
@@ -82,6 +82,18 @@ def _create_base_tables(connection: sqlite3.Connection) -> None:
             last_synced_at TEXT,
             last_full_sync_at TEXT
         );
+
+        -- ShotGrid field schema of each synced type: human label, data type and, for
+        -- list/status fields, the label of each value. Lets the assistant name custom
+        -- fields ("sg_fond_vert__" -> "Fond Vert ?") instead of guessing.
+        CREATE TABLE IF NOT EXISTS entity_fields (
+            entity_type TEXT NOT NULL,
+            field TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            data_type TEXT,
+            value_labels_json TEXT,
+            PRIMARY KEY (entity_type, field)
+        ) WITHOUT ROWID;
 
         -- Signed-in sessions (the cookie only holds the random key).
         CREATE TABLE IF NOT EXISTS user_sessions (
@@ -168,4 +180,22 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
             )
         else:
             _create_fts(connection)
+            if version < SCHEMA_VERSION:
+                # The indexing rules changed (v3: every text field and linked names; v4:
+                # placeholder fields left out): recompute the search index and links.
+                rebuild_derived(connection)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def field_labels(connection: sqlite3.Connection) -> dict[str, dict[str, dict[str, Any]]]:
+    """entity_type -> field -> {name, type, values} from the stored ShotGrid schema."""
+    result: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in connection.execute(
+        "SELECT entity_type, field, display_name, data_type, value_labels_json FROM entity_fields"
+    ):
+        result.setdefault(row["entity_type"], {})[row["field"]] = {
+            "name": row["display_name"],
+            "type": row["data_type"],
+            "values": json.loads(row["value_labels_json"]) if row["value_labels_json"] else {},
+        }
+    return result
